@@ -1300,11 +1300,12 @@ def _apply_charge_control(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw,
             min_raw = int(cfg.min_charge_rate_w / wchamax * 100.0 * (10 ** abs(sf))) if wchamax > 0 else 0
             min_raw = min(min_raw, int(100 * (10 ** abs(sf))))
             log.info("SoC %.2f%% - outside charging window at %s -> min rate (raw %d, StorCtl_Mod=1)", soc, now_time.strftime("%H:%M"), min_raw)
-            _conditional_write(state, cfg, storage, min_raw, None, 1, args.dry_run, now)
+            _conditional_write(state, cfg, storage, min_raw, max_raw, 1, args.dry_run, now)
             return
 
     if not cfg.feat_charge_limit and not cfg.charge_taper and cfg.charging_profile == "none":
-        log.info("No charge_limit feature and no taper rules - nothing to do")
+        log.info("No charge_limit feature and no taper rules - writing neutral setpoint")
+        _conditional_write(state, cfg, storage, max_raw, max_raw, 0, args.dry_run, now)
         return
 
     # Profile ceiling for current hour
@@ -1314,7 +1315,7 @@ def _apply_charge_control(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw,
         hour_rate_pct = charging_plan.get(hour_val, 100.0)
         if hour_rate_pct <= 0.0:
             log.info("Profile %s: zero rate at hour %02d - blocking charge (InWRte=0, StorCtl_Mod=1)", cfg.charging_profile, hour_val)
-            _conditional_write(state, cfg, storage, 0, None, 1, args.dry_run, now)
+            _conditional_write(state, cfg, storage, 0, max_raw, 1, args.dry_run, now)
             return
         profile_ceiling_raw = min(max_raw, int(hour_rate_pct / 100.0 * max_raw))
         log.info("Profile %s ceiling at hour %02d: %.1f%% (raw %d)", cfg.charging_profile, hour_val, hour_rate_pct, profile_ceiling_raw)
@@ -1322,7 +1323,7 @@ def _apply_charge_control(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw,
     if not cfg.feat_charge_limit and not cfg.charge_taper:
         # Only profile active, no taper/limit: apply profile ceiling directly
         storctl = 1 if profile_ceiling_raw < max_raw else 0
-        _conditional_write(state, cfg, storage, profile_ceiling_raw, None, storctl, args.dry_run, now)
+        _conditional_write(state, cfg, storage, profile_ceiling_raw, max_raw, storctl, args.dry_run, now)
         return
 
     inw_rte, storctl = compute_charge_setpoint(
@@ -1357,7 +1358,7 @@ def _apply_charge_control(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw,
         if storctl == 0:
             storctl = 1
 
-    _conditional_write(state, cfg, storage, inw_rte, None, storctl, args.dry_run, now)
+    _conditional_write(state, cfg, storage, inw_rte, max_raw, storctl, args.dry_run, now)
 
 
 def _apply_night_export(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw, now, today, state=None):
@@ -1461,7 +1462,7 @@ def _apply_night_export(args, cfg, storage, soc, wchamax, sf, sf_abs, max_raw, n
     # StorCtl_Mod=1: discharge limit NOT active, charge limit active
     # don't get confused, setting a _charge_ limit with a negative value
     # actually means discharge with at least out_raw Watt.
-    _conditional_write(state, cfg, storage, out_raw, None, 1, args.dry_run, now)
+    _conditional_write(state, cfg, storage, out_raw, max_raw, 1, args.dry_run, now)
 
 
 # ---------------------------------------------------------------------------

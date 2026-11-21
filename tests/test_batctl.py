@@ -713,3 +713,107 @@ class TestComputeDischargeSetpointExtend:
             extend_hours=2.0,
         )
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# cmd_run: every run writes a full setpoint
+# ---------------------------------------------------------------------------
+
+class _Reg:
+    def __init__(self, value):
+        self.value = value
+
+
+class _FakeStorage:
+    """Model 124 pre-loaded with a night forced-discharge setpoint."""
+
+    def __init__(self):
+        self.InOutWRte_SF = _Reg(-2)
+        self.ChaState = _Reg(60)
+        self.ChaState_SF = _Reg(0)
+        self.WChaMax = _Reg(7680)
+        self.WChaMax_SF = _Reg(0)
+        self.InWRte = _Reg(-500)
+        self.OutWRte = _Reg(2500)
+        self.StorCtl_Mod = _Reg(1)
+
+    def read(self):
+        pass
+
+    def write(self):
+        pass
+
+
+class _FakeDevice:
+    def __init__(self, storage):
+        self.models = {124: [storage]}
+
+
+_BASE_CONF = """
+[connection]
+host = x
+[battery]
+capacity_kwh = 7.68
+[location]
+latitude = 48.21
+longitude = 16.37
+timezone = Europe/Vienna
+[state]
+enabled = false
+"""
+
+_DAY_CONFIGS = {
+    "night_export_only": "[features]\nnight_grid_export = true\n",
+    "no_features": "[features]\n",
+    "charge_window_inside": (
+        "[features]\ncharge_windows = true\n"
+        "[charge_windows]\nwindows = 00:00-23:59\n"
+    ),
+    "charge_window_outside": (
+        "[features]\ncharge_windows = true\n"
+        "[charge_windows]\nwindows = 03:00-04:00\n"
+    ),
+}
+
+
+def _run_at(monkeypatch, tmp_path, extra_conf, hour):
+    import types
+    import batctl
+
+    conf = tmp_path / "batctl.conf"
+    conf.write_text(_BASE_CONF + extra_conf)
+    storage = _FakeStorage()
+    monkeypatch.setattr(batctl, "connect_device", lambda cfg: _FakeDevice(storage))
+
+    real_dt = datetime.datetime
+
+    class _FrozenDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            when = real_dt(2026, 6, 1, hour, 0, tzinfo=ZoneInfo("Europe/Vienna"))
+            return when.astimezone(tz) if tz else when.replace(tzinfo=None)
+
+    monkeypatch.setattr(batctl.datetime, "datetime", _FrozenDT)
+    args = types.SimpleNamespace(
+        config=str(conf), dry_run=False, restore=False, deactivate=False,
+    )
+    batctl.cmd_run(args)
+    return storage
+
+
+class TestCmdRunFullSetpoint:
+    @pytest.mark.parametrize("name", sorted(_DAY_CONFIGS))
+    def test_day_run_clears_night_forced_discharge(self, monkeypatch, tmp_path, name):
+        st = _run_at(monkeypatch, tmp_path, _DAY_CONFIGS[name], hour=12)
+        assert st.InWRte.value >= 0
+        assert st.OutWRte.value == 10000
+
+    def test_night_export_only_day_run_is_neutral(self, monkeypatch, tmp_path):
+        st = _run_at(monkeypatch, tmp_path, _DAY_CONFIGS["night_export_only"], hour=12)
+        assert (st.InWRte.value, st.OutWRte.value, st.StorCtl_Mod.value) == (10000, 10000, 0)
+
+    def test_night_forced_discharge_writes_explicit_out_rate(self, monkeypatch, tmp_path):
+        st = _run_at(monkeypatch, tmp_path, _DAY_CONFIGS["night_export_only"], hour=2)
+        assert st.InWRte.value < 0
+        assert st.OutWRte.value == 10000
+        assert st.StorCtl_Mod.value == 1
