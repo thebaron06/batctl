@@ -758,7 +758,7 @@ capacity_kwh = 7.68
 latitude = 48.21
 longitude = 16.37
 timezone = Europe/Vienna
-[state]
+[statefile]
 enabled = false
 """
 
@@ -769,6 +769,12 @@ _DAY_CONFIGS = {
         "[features]\ncharge_windows = true\n"
         "[charge_windows]\nwindows = 00:00-23:59\n"
     ),
+    "charge_limit": "[features]\ncharge_limit = true\n[charging]\nupper_soc_limit = 50\n",
+    "charge_taper": "[charge_taper]\n50 = 0.5\n",
+    "charge_limit_and_taper": (
+        "[features]\ncharge_limit = true\n[charging]\nupper_soc_limit = 90\n"
+        "[charge_taper]\n50 = 0.5\n"
+    ),
     "charge_window_outside": (
         "[features]\ncharge_windows = true\n"
         "[charge_windows]\nwindows = 03:00-04:00\n"
@@ -776,12 +782,17 @@ _DAY_CONFIGS = {
 }
 
 
-def _run_at(monkeypatch, tmp_path, extra_conf, hour):
+def _run_at(monkeypatch, tmp_path, extra_conf, hour, state_file=None):
     import types
     import batctl
 
     conf = tmp_path / "batctl.conf"
-    conf.write_text(_BASE_CONF + extra_conf)
+    base = _BASE_CONF
+    if state_file is not None:
+        base = base.replace(
+            "enabled = false", f"enabled = true\npath = {state_file}"
+        )
+    conf.write_text(base + extra_conf)
     storage = _FakeStorage()
     monkeypatch.setattr(batctl, "connect_device", lambda cfg: _FakeDevice(storage))
 
@@ -790,7 +801,7 @@ def _run_at(monkeypatch, tmp_path, extra_conf, hour):
     class _FrozenDT(real_dt):
         @classmethod
         def now(cls, tz=None):
-            when = real_dt(2026, 6, 1, hour, 0, tzinfo=ZoneInfo("Europe/Vienna"))
+            when = cls(2026, 6, 1, hour, 0, tzinfo=ZoneInfo("Europe/Vienna"))
             return when.astimezone(tz) if tz else when.replace(tzinfo=None)
 
     monkeypatch.setattr(batctl.datetime, "datetime", _FrozenDT)
@@ -817,3 +828,49 @@ class TestCmdRunFullSetpoint:
         assert st.InWRte.value < 0
         assert st.OutWRte.value == 10000
         assert st.StorCtl_Mod.value == 1
+
+
+_PROFILE_CONF = (
+    "[charging]\nprofile = solar_follow\n[weather]\npv_peak_kwp = 5\n"
+)
+
+
+def _plan_state(rate_pct):
+    return {
+        "charging_plan": {
+            "date": "2026-06-01",
+            "profile": "solar_follow",
+            "rates": {"12": rate_pct},
+        }
+    }
+
+
+class TestCmdRunProfileAndState:
+    @pytest.mark.parametrize("rate_pct", [0.0, 50.0])
+    def test_profile_writes_explicit_out_rate(self, monkeypatch, tmp_path, rate_pct):
+        sf = tmp_path / "state.json"
+        sf.write_text(json.dumps(_plan_state(rate_pct)))
+        st = _run_at(monkeypatch, tmp_path, _PROFILE_CONF, hour=12, state_file=str(sf))
+        assert st.InWRte.value == int(rate_pct / 100 * 10000)
+        assert st.OutWRte.value == 10000
+        assert st.StorCtl_Mod.value == 1
+
+    def test_legacy_null_out_rate_state_is_rewritten_neutral(self, monkeypatch, tmp_path):
+        sf = tmp_path / "state.json"
+        legacy = {
+            "setpoint": {
+                "written_at": datetime.datetime(
+                    2026, 6, 1, 12, 0, tzinfo=ZoneInfo("Europe/Vienna")
+                ).isoformat(),
+                "storctl_mod": 0,
+                "inw_rte": 10000,
+                "out_w_rte": None,
+            }
+        }
+        sf.write_text(json.dumps(legacy))
+        st = _run_at(
+            monkeypatch, tmp_path, _DAY_CONFIGS["no_features"], hour=12,
+            state_file=str(sf),
+        )
+        assert (st.InWRte.value, st.OutWRte.value, st.StorCtl_Mod.value) == (10000, 10000, 0)
+        assert json.loads(sf.read_text())["setpoint"]["out_w_rte"] == 10000
